@@ -60,6 +60,10 @@ pub struct EwmhAtoms {
     pub net_wm_state: Atom,
     pub net_wm_state_fullscreen: Atom,
     pub net_wm_state_above: Atom,
+    pub net_wm_window_type: Atom,
+    pub net_wm_window_type_dock: Atom,
+    pub net_wm_strut: Atom,
+    pub net_wm_strut_partial: Atom,
     pub net_close_window: Atom,
     pub net_wm_pid: Atom,
     pub utf8_string: Atom,
@@ -81,6 +85,10 @@ impl EwmhAtoms {
         let net_wm_state = conn.intern_atom(false, b"_NET_WM_STATE")?;
         let net_wm_state_fullscreen = conn.intern_atom(false, b"_NET_WM_STATE_FULLSCREEN")?;
         let net_wm_state_above = conn.intern_atom(false, b"_NET_WM_STATE_ABOVE")?;
+        let net_wm_window_type = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE")?;
+        let net_wm_window_type_dock = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DOCK")?;
+        let net_wm_strut = conn.intern_atom(false, b"_NET_WM_STRUT")?;
+        let net_wm_strut_partial = conn.intern_atom(false, b"_NET_WM_STRUT_PARTIAL")?;
         let net_close_window = conn.intern_atom(false, b"_NET_CLOSE_WINDOW")?;
         let net_wm_pid = conn.intern_atom(false, b"_NET_WM_PID")?;
         let utf8_string = conn.intern_atom(false, b"UTF8_STRING")?;
@@ -99,6 +107,10 @@ impl EwmhAtoms {
             net_wm_state: net_wm_state.reply()?.atom,
             net_wm_state_fullscreen: net_wm_state_fullscreen.reply()?.atom,
             net_wm_state_above: net_wm_state_above.reply()?.atom,
+            net_wm_window_type: net_wm_window_type.reply()?.atom,
+            net_wm_window_type_dock: net_wm_window_type_dock.reply()?.atom,
+            net_wm_strut: net_wm_strut.reply()?.atom,
+            net_wm_strut_partial: net_wm_strut_partial.reply()?.atom,
             net_close_window: net_close_window.reply()?.atom,
             net_wm_pid: net_wm_pid.reply()?.atom,
             utf8_string: utf8_string.reply()?.atom,
@@ -106,7 +118,7 @@ impl EwmhAtoms {
     }
 
     /// Returns the array of supported EWMH atoms to set on `_NET_SUPPORTED`.
-    pub fn supported_atoms(&self) -> [Atom; 15] {
+    pub fn supported_atoms(&self) -> [Atom; 19] {
         [
             self.net_supported,
             self.net_client_list,
@@ -121,6 +133,10 @@ impl EwmhAtoms {
             self.net_wm_state,
             self.net_wm_state_fullscreen,
             self.net_wm_state_above,
+            self.net_wm_window_type,
+            self.net_wm_window_type_dock,
+            self.net_wm_strut,
+            self.net_wm_strut_partial,
             self.net_close_window,
             self.net_wm_pid,
         ]
@@ -319,6 +335,34 @@ pub fn update_net_current_desktop(
         atoms.net_current_desktop,
         AtomEnum::CARDINAL,
         &[desktop_idx],
+    )?;
+    conn.flush()?;
+    Ok(())
+}
+
+/// Updates the root window's `_NET_WORKAREA` property (`[x, y, width, height]` per desktop).
+pub fn update_net_workarea(
+    conn: &impl Connection,
+    root: Window,
+    workarea: crate::layout::Rect,
+    num_desktops: u32,
+    atoms: &EwmhAtoms,
+) -> Result<(), X11Error> {
+    let x = workarea.x.max(0) as u32;
+    let y = workarea.y.max(0) as u32;
+    let mut data = Vec::with_capacity((num_desktops * 4) as usize);
+    for _ in 0..num_desktops {
+        data.push(x);
+        data.push(y);
+        data.push(workarea.width);
+        data.push(workarea.height);
+    }
+    conn.change_property32(
+        PropMode::REPLACE,
+        root,
+        atoms.net_workarea,
+        AtomEnum::CARDINAL,
+        &data,
     )?;
     conn.flush()?;
     Ok(())

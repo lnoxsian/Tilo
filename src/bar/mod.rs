@@ -566,8 +566,8 @@ pub fn set_statusbar_struts(
     window_id: u32,
     rect: Rect,
 ) -> Result<(), StatusbarError> {
-    let top_strut = if rect.y == 0 { rect.height } else { 0 };
-    let bottom_strut = if rect.y > 0 { rect.height } else { 0 };
+    let top_strut = (rect.y + rect.height as i32).max(0) as u32;
+    let bottom_strut = 0u32;
     let net_wm_strut = conn.intern_atom(false, b"_NET_WM_STRUT")?.reply()?.atom;
     conn.change_property32(
         PropMode::REPLACE,
@@ -581,6 +581,12 @@ pub fn set_statusbar_struts(
         .intern_atom(false, b"_NET_WM_STRUT_PARTIAL")?
         .reply()?
         .atom;
+    let top_start_x = rect.x.max(0) as u32;
+    let top_end_x = if rect.width > 0 {
+        (rect.x + rect.width as i32 - 1).max(rect.x).max(0) as u32
+    } else {
+        0
+    };
     let strut_partial: [u32; 12] = [
         0,            // left
         0,            // right
@@ -590,10 +596,10 @@ pub fn set_statusbar_struts(
         0, // left_start_y, left_end_y
         0,
         0, // right_start_y, right_end_y
-        rect.x as u32,
-        (rect.x + rect.width as i32) as u32, // top_start_x, top_end_x
-        rect.x as u32,
-        (rect.x + rect.width as i32) as u32, // bottom_start_x, bottom_end_x
+        top_start_x,
+        top_end_x, // top_start_x, top_end_x (inclusive EWMH coordinates)
+        0,
+        0, // bottom_start_x, bottom_end_x
     ];
     conn.change_property32(
         PropMode::REPLACE,

@@ -128,6 +128,8 @@ pub struct WindowManager {
     pub secondary_statusbars: Vec<Statusbar>,
     /// Built-in application launcher instance if initialized.
     pub launcher: Option<crate::launcher::Launcher>,
+    /// External EWMH dock/panel registry and cached workareas.
+    pub dock_state: crate::x11::dock::DockState,
     /// Dedicated floating scratchpad state (Phase 23).
     pub scratchpad: crate::scratchpad::Scratchpad,
     /// Active mouse drag interaction state (Phase 24).
@@ -247,7 +249,7 @@ impl WindowManager {
             (None, None)
         };
 
-        Ok(Self {
+        let mut wm = Self {
             context,
             client_state: ClientState::new(),
             running: true,
@@ -273,6 +275,7 @@ impl WindowManager {
                 l.transparency_mode = config.launcher_transparency_mode();
                 Some(l)
             },
+            dock_state: crate::x11::dock::DockState::default(),
             scratchpad: crate::scratchpad::Scratchpad::default(),
             mouse_action: crate::mouse::MouseAction::None,
             mouse_bindings,
@@ -282,7 +285,27 @@ impl WindowManager {
             wake_pipe_read: wake_read,
             wake_pipe_write: wake_write,
             config,
-        })
+        };
+        let _ = wm.sync_workareas_and_retile(false);
+        Ok(wm)
+    }
+
+    /// Returns `true` if `window` is the root window or an internal Tilo UI/supporting window.
+    pub fn is_internal_window(&self, window: Window) -> bool {
+        window == self.context.root_window
+            || window == self.supporting_window
+            || self
+                .statusbar
+                .as_ref()
+                .is_some_and(|b| b.window_id == window)
+            || self
+                .secondary_statusbars
+                .iter()
+                .any(|b| b.window_id == window)
+            || self
+                .launcher
+                .as_ref()
+                .is_some_and(|l| l.window_id == window)
     }
 
     /// Applies a new [`Config`] to the running window manager, updating borders,
@@ -775,35 +798,21 @@ pub fn reload_config(state: &mut WindowManager) -> Result<(), ReloadError> {
 ///
 /// # Returns
 /// Result indicating success.
-pub fn manage_existing_windows(
+pub(crate) fn scan_existing_root_windows(
     conn: &impl Connection,
     root: u32,
-    state: &mut WindowManager,
-) -> Result<(), WmError> {
+    state: &WindowManager,
+) -> Result<(Vec<(Window, bool)>, Vec<Window>), WmError> {
     let tree = conn
         .query_tree(root)
         .map_err(|e| WmError::ConnectionLost(e.to_string()))?
         .reply()
         .map_err(|e| WmError::X11ProtocolError(crate::x11::X11Error::Reply(e)))?;
 
+    let mut docks = Vec::new();
+    let mut normal_clients = Vec::new();
     for child in tree.children {
-        if child == root || child == state.supporting_window {
-            continue;
-        }
-        if state
-            .statusbar
-            .as_ref()
-            .map(|b| b.window_id == child)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        if state
-            .launcher
-            .as_ref()
-            .map(|l| l.window_id == child)
-            .unwrap_or(false)
-        {
+        if state.is_internal_window(child) {
             continue;
         }
 
@@ -821,10 +830,50 @@ pub fn manage_existing_windows(
             Err(err) => return Err(WmError::ConnectionLost(err.to_string())),
         };
 
-        if attrs.override_redirect || attrs.map_state == MapState::UNMAPPED {
+        if attrs.map_state == MapState::UNMAPPED {
             continue;
         }
 
+        match crate::x11::dock::is_dock_window(conn, child, &state.ewmh_atoms) {
+            Ok(true) => {
+                docks.push((child, attrs.override_redirect));
+                continue;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if is_connection_lost_error(&err) {
+                    return Err(WmError::ConnectionLost(err.to_string()));
+                }
+                if crate::error::is_client_disconnect_error(&err) {
+                    continue;
+                }
+            }
+        }
+
+        if !attrs.override_redirect {
+            normal_clients.push(child);
+        }
+    }
+
+    Ok((docks, normal_clients))
+}
+
+pub fn manage_existing_windows(
+    conn: &impl Connection,
+    root: u32,
+    state: &mut WindowManager,
+) -> Result<(), WmError> {
+    let (docks, normal_clients) = scan_existing_root_windows(conn, root, state)?;
+
+    for (dock_win, is_override) in docks {
+        if let Err(err) = state.adopt_dock_window(dock_win, is_override, false)
+            && is_connection_lost_error(&err)
+        {
+            return Err(WmError::ConnectionLost(err.to_string()));
+        }
+    }
+
+    for child in normal_clients {
         if let Err(err) = state.manage_window(child) {
             if is_connection_lost_error(&err) {
                 return Err(WmError::ConnectionLost(err.to_string()));
@@ -836,7 +885,7 @@ pub fn manage_existing_windows(
         }
     }
 
-    let _ = state.retile();
+    let _ = state.sync_workareas_and_retile(true);
     let _ = state.render_statusbar();
     let _ = state.context.flush();
     Ok(())
@@ -920,6 +969,10 @@ pub fn perform_graceful_shutdown(
     }
 
     state.client_state = ClientState::new();
+    for (dock_win, _) in state.dock_state.docks.drain() {
+        let aux = ChangeWindowAttributesAux::default().event_mask(EventMask::NO_EVENT);
+        let _ = conn.change_window_attributes(dock_win, &aux);
+    }
     for ws in state.workspace_manager.workspaces.values_mut() {
         ws.clients.clear();
         ws.focused_client = None;

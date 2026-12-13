@@ -127,7 +127,7 @@ impl WindowManager {
         }
 
         let _ = self.render_statusbar();
-        let _ = self.retile();
+        let _ = self.sync_workareas_and_retile(false);
         Ok(win_id)
     }
 
@@ -151,7 +151,7 @@ impl WindowManager {
         self.create_statusbar_for_rect(sec_rect, &sec_modules, sec_tag, &occupied_sec, "secondary")
     }
 
-    /// Disables and destroys all built-in statusbars, releasing reserved screen space.
+    /// Disables and destroys all built-in statusbars, releasing only their reserved screen space.
     pub fn disable_statusbar(&mut self) -> Result<(), X11Error> {
         if let Some(bar) = self.statusbar.take() {
             bar.destroy(&self.context.connection)?;
@@ -159,7 +159,7 @@ impl WindowManager {
         for bar in self.secondary_statusbars.drain(..) {
             let _ = bar.destroy(&self.context.connection);
         }
-        self.retile()?;
+        self.sync_workareas_and_retile(false)?;
         Ok(())
     }
 

@@ -29,7 +29,7 @@ Published on the root window at startup and updated as state changes:
 | `_NET_NUMBER_OF_DESKTOPS` | `9` at startup | Startup |
 | `_NET_DESKTOP_NAMES` | Null-separated `"1\02\0...9"` | Startup |
 | `_NET_DESKTOP_GEOMETRY` | Root width × height | Startup, RandR change |
-| `_NET_WORKAREA` | Work area per desktop (excludes bar) | Startup, RandR change |
+| `_NET_WORKAREA` | Work area per desktop (excludes built-in bar and external docks) | Startup, bar toggle, dock/strut change, RandR change |
 | `_NET_SUPPORTING_WM_CHECK` | Supporting window ID | Startup |
 | `_NET_WM_NAME` | `"tilo"` on supporting window | Startup |
 
@@ -47,7 +47,9 @@ Published on the root window at startup and updated as state changes:
 | `WM_HINTS` | Urgency hint, input flag |
 | `WM_NORMAL_HINTS` | Size hints (min/max/increment) |
 | `WM_PROTOCOLS` | Supported protocols (e.g., `WM_DELETE_WINDOW`) |
-| `_NET_WM_WINDOW_TYPE` | Window type (dialog, dock, splash, etc.) |
+| `_NET_WM_WINDOW_TYPE` | Window type (`_NET_WM_WINDOW_TYPE_DOCK`, dialog, etc.) |
+| `_NET_WM_STRUT` | Legacy full-edge dock reservation (`[left, right, top, bottom]`) |
+| `_NET_WM_STRUT_PARTIAL` | Partial-range dock reservation (`CARDINAL[12]`) |
 | `_NET_WM_STATE` | Requested state (fullscreen, above, etc.) |
 
 ### Written by Tilo
@@ -68,7 +70,8 @@ On startup, tilo queries the root tree and adopts all **pre-existing** top-level
 | Window is the root | Skip |
 | Window is the supporting window | Skip |
 | Window is the bar or launcher | Skip |
-| `override_redirect` flag set | Skip (menus, tooltips, etc.) |
+| `_NET_WM_WINDOW_TYPE` includes `_NET_WM_WINDOW_TYPE_DOCK` | Track as external dock (independent of tiling/focus) |
+| `override_redirect` flag set (non-dock) | Skip (menus, tooltips, etc.) |
 | Unmapped (`map_state != IsViewable`) | Skip |
 | All others | Adopt (manage) |
 
@@ -143,17 +146,28 @@ When exiting fullscreen:
 
 ---
 
-## Bar and Strut
+## Bar, External Docks, and Struts
+
+### Built-in Bar
 
 The built-in bar is an `override_redirect` dock window. It publishes:
 
 | Property | Value |
 |---|---|
 | `_NET_WM_WINDOW_TYPE` | `_NET_WM_WINDOW_TYPE_DOCK` |
-| `_NET_WM_STRUT` | Top reservation = bar height |
-| `_NET_WM_STRUT_PARTIAL` | Full strut geometry (top, left x range) |
+| `_NET_WM_STRUT` | Top reservation = bar bottom edge in root coordinates |
+| `_NET_WM_STRUT_PARTIAL` | Full strut geometry (`top`, inclusive `top_start_x`..`top_end_x`) |
 
 This allows EWMH-aware pagers and taskbars to correctly compute the work area.
+
+### External Docks and Panels (`_NET_WM_WINDOW_TYPE_DOCK`)
+
+Tilo recognizes external panels (such as `xfce4-panel`, `polybar`, or `tint2`) whose `_NET_WM_WINDOW_TYPE` atom list includes `_NET_WM_WINDOW_TYPE_DOCK`:
+
+- **Lifecycle independence:** Dock windows are not added to tiling, workspace client lists, focus history, or `_NET_CLIENT_LIST`, and they never receive Tilo window borders or steal input focus. On shutdown, Tilo releases its event masks without closing or killing externally launched panel processes.
+- **Geometry and stacking:** `MapRequest`, `ConfigureRequest`, and `ConfigureNotify` preserve the panel's requested geometry and stacking order.
+- **Strut parsing and validation:** Tilo reads `_NET_WM_STRUT_PARTIAL` (supporting all four edges and partial ranges) and falls back to legacy `_NET_WM_STRUT` when the partial property is missing or invalid (wrong type/format/length, signed-wrap values `> i32::MAX`, inverted `start > end`, or uninitialized `0..0` partial ranges for a non-zero edge). Absent or malformed hints safely produce zero reservation.
+- **Root-coordinate workareas:** Strut reservations are evaluated in EWMH root-window coordinates, checked against each monitor's bounds, composed with Tilo's built-in statusbar without double-counting, and clamped to guarantee valid positive tiling dimensions. `_NET_WORKAREA` and affected monitor layouts are updated event-driven whenever docks map, unmap, destroy, reconfigure, or change `_NET_WM_WINDOW_TYPE` / `_NET_WM_STRUT` / `_NET_WM_STRUT_PARTIAL` (skipping redundant retiles when the effective reservation is unchanged).
 
 ---
 

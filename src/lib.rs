@@ -33,6 +33,7 @@ pub use client::scratchpad;
 
 pub use x11::atoms;
 pub use x11::cursor;
+pub use x11::dock;
 pub use x11::error;
 pub use x11::ewmh;
 pub use x11::icccm;

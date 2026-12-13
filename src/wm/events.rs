@@ -13,8 +13,8 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     Allow, AtomEnum, ButtonPressEvent, ButtonReleaseEvent, ClientMessageEvent, ConfigWindow,
     ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt, EnterNotifyEvent, EventMask,
-    GrabMode, KeyPressEvent, MotionNotifyEvent, NotifyDetail, NotifyMode, PropertyNotifyEvent,
-    StackMode, Window,
+    GrabMode, KeyPressEvent, MapNotifyEvent, MapState, MotionNotifyEvent, NotifyDetail, NotifyMode,
+    PropertyNotifyEvent, StackMode, Window,
 };
 
 impl WindowManager {
@@ -28,6 +28,9 @@ impl WindowManager {
             Event::MapRequest(ev) => {
                 self.stats.map_requests += 1;
                 self.handle_map_request(ev.window)?;
+            }
+            Event::MapNotify(ev) => {
+                self.handle_map_notify(&ev)?;
             }
             Event::ConfigureRequest(ev) => {
                 self.stats.configure_requests += 1;
@@ -74,6 +77,14 @@ impl WindowManager {
             Event::ConfigureNotify(ev) => {
                 if ev.window == self.context.root_window {
                     let _ = self.refresh_monitors();
+                } else if let Some(dock) = self.dock_state.docks.get_mut(&ev.window) {
+                    dock.rect = Rect::new(
+                        i32::from(ev.x),
+                        i32::from(ev.y),
+                        u32::from(ev.width),
+                        u32::from(ev.height),
+                    );
+                    self.sync_workareas_and_retile(false)?;
                 }
             }
             Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
@@ -115,6 +126,33 @@ impl WindowManager {
 
     /// Handles a request from a client to map (show) its window.
     pub fn handle_map_request(&mut self, window: Window) -> Result<(), X11Error> {
+        if self.is_internal_window(window) {
+            return Ok(());
+        }
+        if self.dock_state.contains(window) {
+            match crate::x11::dock::is_dock_window(
+                &self.context.connection,
+                window,
+                &self.ewmh_atoms,
+            ) {
+                Ok(true) => {
+                    self.adopt_dock_window(window, false, true)?;
+                    return Ok(());
+                }
+                Ok(false) => {
+                    self.remove_dock_window(window)?;
+                }
+                Err(err) => {
+                    if crate::error::is_connection_lost_error(&err) {
+                        return Err(err);
+                    }
+                    if crate::error::is_client_disconnect_error(&err) {
+                        self.remove_dock_window(window)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         if self.client_state.contains(window) {
             self.retile()?;
             self.map_client(window)?;
@@ -126,12 +164,47 @@ impl WindowManager {
         Ok(())
     }
 
+    /// Handles MapNotify events for override-redirect external dock windows.
+    pub fn handle_map_notify(&mut self, event: &MapNotifyEvent) -> Result<(), X11Error> {
+        if self.is_internal_window(event.window) || self.client_state.contains(event.window) {
+            return Ok(());
+        }
+        if self.dock_state.contains(event.window) {
+            self.adopt_dock_window(event.window, event.override_redirect, false)?;
+            return Ok(());
+        }
+        if event.override_redirect {
+            match crate::x11::dock::is_dock_window(
+                &self.context.connection,
+                event.window,
+                &self.ewmh_atoms,
+            ) {
+                Ok(true) => {
+                    self.adopt_dock_window(event.window, true, false)?;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    if crate::error::is_connection_lost_error(&err) {
+                        return Err(err);
+                    }
+                    if !crate::error::is_client_disconnect_error(&err) {
+                        eprintln!(
+                            "[WARN  tilo::wm] Failed to check override-redirect dock 0x{:x}: {}",
+                            event.window, err
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Handles a request from a client to change its size, position, or stacking order.
     pub fn handle_configure_request(
         &mut self,
         event: &ConfigureRequestEvent,
     ) -> Result<(), X11Error> {
-        // Unmanaged window: pass through requested geometry directly to X server
+        // External dock or unmanaged window: preserve requested geometry and stacking directly
         if !self.client_state.contains(event.window) {
             let mut aux = ConfigureWindowAux::default();
             if event.value_mask.contains(ConfigWindow::X) {
@@ -157,10 +230,49 @@ impl WindowManager {
             }
 
             if let Err(err) = self.context.connection.configure_window(event.window, &aux) {
+                let xerr = X11Error::Connection(err);
+                if crate::error::is_connection_lost_error(&xerr) {
+                    return Err(xerr);
+                }
                 eprintln!(
                     "[WARN  tilo::wm] Failed to configure unmanaged window 0x{:x}: {}",
-                    event.window, err
+                    event.window, xerr
                 );
+            }
+
+            if let Some(dock) = self.dock_state.docks.get_mut(&event.window) {
+                if event.value_mask.contains(ConfigWindow::X) {
+                    dock.rect.x = i32::from(event.x);
+                }
+                if event.value_mask.contains(ConfigWindow::Y) {
+                    dock.rect.y = i32::from(event.y);
+                }
+                if event.value_mask.contains(ConfigWindow::WIDTH) {
+                    dock.rect.width = u32::from(event.width);
+                }
+                if event.value_mask.contains(ConfigWindow::HEIGHT) {
+                    dock.rect.height = u32::from(event.height);
+                }
+                match crate::x11::dock::read_dock_strut(
+                    &self.context.connection,
+                    event.window,
+                    &self.ewmh_atoms,
+                ) {
+                    Ok(strut) => {
+                        if let Some(d) = self.dock_state.docks.get_mut(&event.window) {
+                            d.strut = strut;
+                        }
+                        self.sync_workareas_and_retile(false)?;
+                    }
+                    Err(err) => {
+                        if crate::error::is_connection_lost_error(&err) {
+                            return Err(err);
+                        }
+                        if crate::error::is_client_disconnect_error(&err) {
+                            self.remove_dock_window(event.window)?;
+                        }
+                    }
+                }
             }
             return Ok(());
         }
@@ -337,10 +449,13 @@ impl WindowManager {
             return Ok(());
         }
 
-        // If statusbar window was destroyed, ignore
-        if let Some(ref bar) = self.statusbar
-            && bar.window_id == window
-        {
+        // Ignore internal Tilo statusbar windows
+        if self.is_internal_window(window) {
+            return Ok(());
+        }
+
+        // External dock destroyed: release its reservation and update affected layouts
+        if self.remove_dock_window(window)? {
             return Ok(());
         }
 
@@ -359,9 +474,10 @@ impl WindowManager {
         {
             return Ok(());
         }
-        if let Some(ref bar) = self.statusbar
-            && bar.window_id == window
-        {
+        if self.is_internal_window(window) {
+            return Ok(());
+        }
+        if self.remove_dock_window(window)? {
             return Ok(());
         }
         if !self.client_state.contains(window) {
@@ -502,6 +618,106 @@ impl WindowManager {
                     geom.into(),
                     self.border_config.width,
                 );
+            }
+        } else if event.atom == self.ewmh_atoms.net_wm_window_type {
+            if self.is_internal_window(event.window) {
+                return Ok(());
+            }
+            match crate::x11::dock::is_dock_window(
+                &self.context.connection,
+                event.window,
+                &self.ewmh_atoms,
+            ) {
+                Ok(true) => {
+                    if self.client_state.contains(event.window) {
+                        self.convert_client_to_dock(event.window)?;
+                    } else if let Some(existing_or) =
+                        self.dock_state.docks.get(&event.window).map(|d| d.override_redirect)
+                    {
+                        self.adopt_dock_window(event.window, existing_or, false)?;
+                    } else {
+                        let attrs_reply = self
+                            .context
+                            .connection
+                            .get_window_attributes(event.window)
+                            .map_err(X11Error::Connection)?
+                            .reply();
+                        match attrs_reply {
+                            Ok(attrs) if attrs.map_state != MapState::UNMAPPED => {
+                                self.adopt_dock_window(
+                                    event.window,
+                                    attrs.override_redirect,
+                                    false,
+                                )?;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                let xerr = X11Error::Reply(err);
+                                if crate::error::is_connection_lost_error(&xerr) {
+                                    return Err(xerr);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(false) => {
+                    if self.remove_dock_window(event.window)? {
+                        let attrs_reply = self
+                            .context
+                            .connection
+                            .get_window_attributes(event.window)
+                            .map_err(X11Error::Connection)?
+                            .reply();
+                        match attrs_reply {
+                            Ok(attrs)
+                                if !attrs.override_redirect
+                                    && attrs.map_state != MapState::UNMAPPED =>
+                            {
+                                let _ = self.manage_window(event.window)?;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                let xerr = X11Error::Reply(err);
+                                if crate::error::is_connection_lost_error(&xerr) {
+                                    return Err(xerr);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if crate::error::is_connection_lost_error(&err) {
+                        return Err(err);
+                    }
+                    if crate::error::is_client_disconnect_error(&err) {
+                        self.remove_dock_window(event.window)?;
+                    }
+                }
+            }
+        } else if event.atom == self.ewmh_atoms.net_wm_strut
+            || event.atom == self.ewmh_atoms.net_wm_strut_partial
+        {
+            if self.dock_state.contains(event.window) {
+                match crate::x11::dock::read_dock_strut(
+                    &self.context.connection,
+                    event.window,
+                    &self.ewmh_atoms,
+                ) {
+                    Ok(strut) => {
+                        if let Some(dock) = self.dock_state.docks.get_mut(&event.window) {
+                            dock.strut = strut;
+                        }
+                        self.sync_workareas_and_retile(false)?;
+                    }
+                    Err(err) => {
+                        if crate::error::is_connection_lost_error(&err) {
+                            return Err(err);
+                        }
+                        if crate::error::is_client_disconnect_error(&err) {
+                            self.remove_dock_window(event.window)?;
+                        }
+                    }
+                }
             }
         } else if event.atom == AtomEnum::WM_NAME.into() || event.atom == self.atoms.net_wm_name {
             let title = self.get_window_title(event.window);
@@ -1491,6 +1707,9 @@ impl WindowManager {
 
             if let Some(action) = NetWmStateAction::from_u32(action_num) {
                 let window = event.window;
+                if !self.client_state.contains(window) {
+                    return Ok(());
+                }
                 let is_fullscreen_target = prop1 == atoms.net_wm_state_fullscreen
                     || prop2 == atoms.net_wm_state_fullscreen;
                 let is_above_target =

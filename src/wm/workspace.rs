@@ -206,20 +206,79 @@ impl WindowManager {
             .or_else(|| self.secondary_statusbars.iter().find(|b| is_on_mon(b)))
     }
 
-    /// Calculates the usable screen area on a given monitor after accounting for status bar reservation.
+    /// Calculates the usable screen area on a given monitor after accounting for built-in
+    /// statusbar and external EWMH dock reservations.
     pub fn usable_rect_for_monitor(&self, mon: &crate::monitor::Monitor) -> Rect {
-        let monitor_rect = mon.rect();
-        if let Some(bar) = self.statusbar_for_monitor(mon) {
-            let offset = (bar.rect.y + bar.rect.height as i32) - mon.y;
-            Rect::new(
-                monitor_rect.x,
-                monitor_rect.y + offset,
-                monitor_rect.width,
-                monitor_rect.height.saturating_sub(offset as u32),
-            )
-        } else {
-            monitor_rect
+        let bar_rect = self.statusbar_for_monitor(mon).map(|b| b.rect);
+        crate::x11::dock::compute_monitor_usable_rect(
+            mon,
+            bar_rect,
+            self.dock_state.docks.values(),
+            self.context.screen_width,
+            self.context.screen_height,
+        )
+    }
+
+    /// Recomputes per-monitor usable areas and root `_NET_WORKAREA`, updating X11 properties
+    /// and retiling only affected monitors when effective reservations change.
+    pub fn sync_workareas_and_retile(&mut self, force_retile: bool) -> Result<bool, X11Error> {
+        let monitors = self.monitor_manager.monitors.clone();
+        let monitor_workareas: Vec<(MonitorId, Rect)> = monitors
+            .iter()
+            .map(|m| (m.id, self.usable_rect_for_monitor(m)))
+            .collect();
+        let usable_rects: Vec<Rect> = monitor_workareas.iter().map(|&(_, r)| r).collect();
+        let root_workarea = crate::x11::dock::compute_root_workarea(
+            &usable_rects,
+            self.context.screen_width,
+            self.context.screen_height,
+        );
+
+        let workarea_changed = self.dock_state.last_published_workarea != Some(root_workarea);
+        if workarea_changed {
+            crate::ewmh::update_net_workarea(
+                &self.context.connection,
+                self.context.root_window,
+                root_workarea,
+                9,
+                &self.ewmh_atoms,
+            )?;
+            self.dock_state.last_published_workarea = Some(root_workarea);
         }
+
+        let prev_workareas = &self.dock_state.last_monitor_workareas;
+        let monitor_areas_changed = *prev_workareas != monitor_workareas;
+
+        if force_retile {
+            self.dock_state.last_monitor_workareas = monitor_workareas;
+            self.retile()?;
+            return Ok(true);
+        }
+
+        if monitor_areas_changed {
+            let affected_monitors: Vec<crate::monitor::Monitor> = monitors
+                .into_iter()
+                .filter(|m| {
+                    let new_rect = monitor_workareas
+                        .iter()
+                        .find(|(id, _)| *id == m.id)
+                        .map(|(_, r)| *r);
+                    let old_rect = prev_workareas
+                        .iter()
+                        .find(|(id, _)| *id == m.id)
+                        .map(|(_, r)| *r);
+                    new_rect != old_rect
+                })
+                .collect();
+            self.dock_state.last_monitor_workareas = monitor_workareas;
+            for monitor in &affected_monitors {
+                self.retile_monitor(monitor)?;
+            }
+            self.context.flush()?;
+            return Ok(true);
+        }
+
+        Ok(workarea_changed)
     }
 
     /// Returns the occupied workspace tags (1..=9) belonging to the specified monitor.
@@ -276,135 +335,144 @@ impl WindowManager {
         Ok(())
     }
 
-    /// Recalculates and applies the tiling layout to all visible managed clients on each monitor's active workspace.
-    pub fn retile(&mut self) -> Result<(), X11Error> {
-        let monitors = self.monitor_manager.monitors.clone();
-        for monitor in &monitors {
-            let mon_ws = monitor.workspace;
-            let usable_rect = self.usable_rect_for_monitor(monitor);
+    /// Recalculates and applies the tiling layout for a single monitor's active workspace.
+    pub fn retile_monitor(&mut self, monitor: &crate::monitor::Monitor) -> Result<(), X11Error> {
+        let mon_ws = monitor.workspace;
+        let usable_rect = self.usable_rect_for_monitor(monitor);
 
-            let ws_layout = self
+        let ws_layout = self
+            .workspace_manager
+            .get(mon_ws)
+            .map(|ws| ws.layout)
+            .unwrap_or_default();
+
+        if ws_layout == LayoutType::Tabbed {
+            let ws_clients = self
                 .workspace_manager
                 .get(mon_ws)
-                .map(|ws| ws.layout)
+                .map(|ws| ws.clients.clone())
                 .unwrap_or_default();
+            let tiled_clients: Vec<Window> = ws_clients
+                .into_iter()
+                .filter(|&w| {
+                    self.client_state
+                        .get_client(w)
+                        .map(|c| !c.is_floating() && !c.is_fullscreen())
+                        .unwrap_or(false)
+                })
+                .collect();
 
-            if ws_layout == LayoutType::Tabbed {
+            let active_tab = self
+                .workspace_focus
+                .focused_window_on(mon_ws)
+                .filter(|w| tiled_clients.contains(w))
+                .or_else(|| tiled_clients.first().copied());
+
+            for &w in &tiled_clients {
+                if Some(w) == active_tab {
+                    if let Some(c) = self.client_state.get_client_mut(w) {
+                        c.mapped = true;
+                    }
+                    let _ = self.context.connection.map_window(w);
+                    let _ = self.set_wm_state(w, WmState::Normal);
+                    let mut geom = usable_rect;
+                    geom.width = geom
+                        .width
+                        .saturating_sub(2 * self.layout_config.border_width)
+                        .max(1);
+                    geom.height = geom
+                        .height
+                        .saturating_sub(2 * self.layout_config.border_width)
+                        .max(1);
+                    apply_layout_with_border(
+                        &self.context.connection,
+                        &[w],
+                        &[geom],
+                        self.layout_config.border_width,
+                    )?;
+                } else if let Some(c) = self.client_state.get_client_mut(w)
+                    && c.mapped
+                {
+                    c.mapped = false;
+                    let _ = self.context.connection.unmap_window(w);
+                    let _ = self.set_wm_state(w, WmState::Iconic);
+                }
+            }
+        } else {
+            // Leaving or outside Tabbed layout: ensure all managed tiled windows on current workspace are mapped
+            if mon_ws == self.current_workspace {
                 let ws_clients = self
                     .workspace_manager
                     .get(mon_ws)
                     .map(|ws| ws.clients.clone())
                     .unwrap_or_default();
-                let tiled_clients: Vec<Window> = ws_clients
-                    .into_iter()
-                    .filter(|&w| {
-                        self.client_state
-                            .get_client(w)
-                            .map(|c| !c.is_floating() && !c.is_fullscreen())
-                            .unwrap_or(false)
-                    })
-                    .collect();
-
-                let active_tab = self
-                    .workspace_focus
-                    .focused_window_on(mon_ws)
-                    .filter(|w| tiled_clients.contains(w))
-                    .or_else(|| tiled_clients.first().copied());
-
-                for &w in &tiled_clients {
-                    if Some(w) == active_tab {
-                        if let Some(c) = self.client_state.get_client_mut(w) {
-                            c.mapped = true;
-                        }
+                for &w in &ws_clients {
+                    if let Some(c) = self.client_state.get_client_mut(w)
+                        && !c.mapped
+                        && !c.is_floating()
+                        && !c.is_fullscreen()
+                    {
+                        c.mapped = true;
                         let _ = self.context.connection.map_window(w);
                         let _ = self.set_wm_state(w, WmState::Normal);
-                        let mut geom = usable_rect;
-                        geom.width = geom
-                            .width
-                            .saturating_sub(2 * self.layout_config.border_width);
-                        geom.height = geom
-                            .height
-                            .saturating_sub(2 * self.layout_config.border_width);
-                        apply_layout_with_border(
-                            &self.context.connection,
-                            &[w],
-                            &[geom],
-                            self.layout_config.border_width,
-                        )?;
-                    } else if let Some(c) = self.client_state.get_client_mut(w)
-                        && c.mapped
-                    {
-                        c.mapped = false;
-                        let _ = self.context.connection.unmap_window(w);
-                        let _ = self.set_wm_state(w, WmState::Iconic);
-                    }
-                }
-            } else {
-                // Leaving or outside Tabbed layout: ensure all managed tiled windows on current workspace are mapped
-                if mon_ws == self.current_workspace {
-                    let ws_clients = self
-                        .workspace_manager
-                        .get(mon_ws)
-                        .map(|ws| ws.clients.clone())
-                        .unwrap_or_default();
-                    for &w in &ws_clients {
-                        if let Some(c) = self.client_state.get_client_mut(w)
-                            && !c.mapped
-                            && !c.is_floating()
-                            && !c.is_fullscreen()
-                        {
-                            c.mapped = true;
-                            let _ = self.context.connection.map_window(w);
-                            let _ = self.set_wm_state(w, WmState::Normal);
-                        }
-                    }
-                }
-
-                let visible_tiled = self.client_state.visible_tiled_clients_on_workspace(mon_ws);
-
-                if !visible_tiled.is_empty() {
-                    let pairs = self.get_workspace_window_geometries(mon_ws, &usable_rect);
-
-                    for &(w, r) in &pairs {
-                        if let Some(c) = self.client_state.get_client_mut(w) {
-                            c.tiled_geometry = Some(r);
-                        }
-                    }
-
-                    let windows: Vec<Window> = pairs.iter().map(|(w, _)| *w).collect();
-                    let geometries: Vec<Rect> = pairs.iter().map(|(_, r)| *r).collect();
-                    apply_layout_with_border(
-                        &self.context.connection,
-                        &windows,
-                        &geometries,
-                        self.layout_config.border_width,
-                    )?;
-
-                    // If Monocle layout, raise the focused window above other tiled windows
-                    if ws_layout == LayoutType::Monocle
-                        && let Some(focused) = self.workspace_focus.focused_window_on(mon_ws)
-                    {
-                        let _ = self.context.connection.configure_window(
-                            focused,
-                            &ConfigureWindowAux::default().stack_mode(StackMode::ABOVE),
-                        );
                     }
                 }
             }
 
-            // Keep all mapped floating windows on this monitor's workspace stacked above tiled windows
-            for &w in &self.client_state.floating_clients_on_workspace(mon_ws) {
-                let _ = self
-                    .context
-                    .connection
-                    .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
-            }
+            let visible_tiled = self.client_state.visible_tiled_clients_on_workspace(mon_ws);
 
-            // Keep all mapped fullscreen windows on this monitor's workspace filling this monitor and above
-            for &w in &self.client_state.fullscreen_clients_on_workspace(mon_ws) {
-                let aux = fullscreen_configure_aux(monitor);
-                let _ = self.context.connection.configure_window(w, &aux);
+            if !visible_tiled.is_empty() {
+                let pairs = self.get_workspace_window_geometries(mon_ws, &usable_rect);
+
+                for &(w, r) in &pairs {
+                    if let Some(c) = self.client_state.get_client_mut(w) {
+                        c.tiled_geometry = Some(r);
+                    }
+                }
+
+                let windows: Vec<Window> = pairs.iter().map(|(w, _)| *w).collect();
+                let geometries: Vec<Rect> = pairs.iter().map(|(_, r)| *r).collect();
+                apply_layout_with_border(
+                    &self.context.connection,
+                    &windows,
+                    &geometries,
+                    self.layout_config.border_width,
+                )?;
+
+                // If Monocle layout, raise the focused window above other tiled windows
+                if ws_layout == LayoutType::Monocle
+                    && let Some(focused) = self.workspace_focus.focused_window_on(mon_ws)
+                {
+                    let _ = self.context.connection.configure_window(
+                        focused,
+                        &ConfigureWindowAux::default().stack_mode(StackMode::ABOVE),
+                    );
+                }
             }
+        }
+
+        // Keep all mapped floating windows on this monitor's workspace stacked above tiled windows
+        for &w in &self.client_state.floating_clients_on_workspace(mon_ws) {
+            let _ = self
+                .context
+                .connection
+                .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        }
+
+        // Keep all mapped fullscreen windows on this monitor's workspace filling this monitor and above
+        for &w in &self.client_state.fullscreen_clients_on_workspace(mon_ws) {
+            let aux = fullscreen_configure_aux(monitor);
+            let _ = self.context.connection.configure_window(w, &aux);
+        }
+
+        Ok(())
+    }
+
+    /// Recalculates and applies the tiling layout to all visible managed clients on each monitor's active workspace.
+    pub fn retile(&mut self) -> Result<(), X11Error> {
+        let monitors = self.monitor_manager.monitors.clone();
+        for monitor in &monitors {
+            self.retile_monitor(monitor)?;
         }
 
         self.context.flush()?;
@@ -807,7 +875,7 @@ impl WindowManager {
         let _ = self.render_statusbar();
 
         // Retile all workspaces
-        self.retile()?;
+        self.sync_workareas_and_retile(true)?;
         self.context.flush()?;
         Ok(())
     }
@@ -902,7 +970,7 @@ impl WindowManager {
             let _ = self.clear_focus();
         }
 
-        self.retile()?;
+        self.sync_workareas_and_retile(true)?;
         self.context.flush()?;
         Ok(())
     }
@@ -1090,7 +1158,7 @@ impl WindowManager {
             }
         }
 
-        self.retile()?;
+        self.sync_workareas_and_retile(true)?;
         self.context.flush()?;
         Ok(())
     }

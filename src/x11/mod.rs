@@ -5,12 +5,14 @@
 
 pub mod atoms;
 pub mod cursor;
+pub mod dock;
 pub mod error;
 pub mod ewmh;
 pub mod icccm;
 
 pub use atoms::Atoms;
 pub use cursor::CursorManager;
+pub use dock::*;
 pub use ewmh::*;
 pub use icccm::*;
 

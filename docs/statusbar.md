@@ -29,7 +29,7 @@ statusbar true
 ```
 Supported aliases: `bar`, `enable_statusbar`, `statusbar_enabled`, `bar_enabled`.
 
-When disabled, no status bar window is created, no struts are published, and application windows tile across the entire screen from `y = 0`.
+When disabled, no status bar window is created, no built-in bar struts are published, and only the built-in bar's reservation is released. External EWMH panels (`_NET_WM_WINDOW_TYPE_DOCK`) continue reserving their strut space, and when both the built-in bar and an external panel are active, Tilo composes their reservations per monitor without double-counting overlapping edges.
 Changes take effect immediately on startup or upon `$mod+Shift+r` configuration hot reload.
 
 ---

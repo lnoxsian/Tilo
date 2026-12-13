@@ -441,6 +441,20 @@ Commands are parsed into a program and argument vector. They are launched detach
 > [!IMPORTANT]
 > Autostart uses a direct program/argument vector — shell syntax is **not** available. Use `spawn sh -c "..."` in a keybinding instead if shell features are needed.
 
+### External Panels (e.g., `xfce4-panel`)
+
+Tilo supports external EWMH dock/panel applications via `_NET_WM_WINDOW_TYPE_DOCK` and `_NET_WM_STRUT_PARTIAL` / `_NET_WM_STRUT`. To replace Tilo's built-in bar with `xfce4-panel` (or run an external panel alongside it):
+
+```ini
+# Optional: disable Tilo's built-in status bar so only the external panel occupies the top edge
+statusbar false
+
+# Launch xfce4-panel as a detached process at WM startup
+autostart xfce4-panel
+```
+
+Tilo handles panel reservations, workarea updates (`_NET_WORKAREA`), and tiling around the panel automatically via X11 events. Note that Tilo launches `xfce4-panel` strictly as a detached `autostart` process and does **not** implement XFCE session-manager (`xfce4-session` / XSMP) integration.
+
 ---
 
 ## Hot Reload

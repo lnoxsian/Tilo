@@ -2,7 +2,7 @@
 
 use super::WindowManager;
 use crate::client::{Client, ClientState};
-use crate::error::{WmError, is_connection_lost_error};
+use crate::error::{WmError, is_client_disconnect_error, is_connection_lost_error};
 use crate::ewmh::{update_net_wm_state_above, update_net_wm_state_fullscreen};
 use crate::floating::{calculate_default_floating_geometry, clamp_floating_geometry};
 use crate::focus::{set_window_border_color, set_window_border_width};
@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::{
     ButtonIndex, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, EventMask,
-    InputFocus, MapState, ModMask, StackMode, Window,
+    InputFocus, ModMask, StackMode, Window,
 };
 
 impl WindowManager {
@@ -117,6 +117,150 @@ impl WindowManager {
         Ok(())
     }
 
+    // -- EWMH Dock / Panel Management --
+
+    /// Adopts an external EWMH dock/panel window without admitting it as a normal client.
+    pub fn adopt_dock_window(
+        &mut self,
+        window: Window,
+        override_redirect: bool,
+        should_map: bool,
+    ) -> Result<bool, X11Error> {
+        if self.is_internal_window(window) || self.client_state.contains(window) {
+            return Ok(false);
+        }
+
+        let aux = ChangeWindowAttributesAux::default()
+            .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY);
+        if let Err(err) = self.context.connection.change_window_attributes(window, &aux) {
+            let xerr = X11Error::Connection(err);
+            if is_connection_lost_error(&xerr) {
+                return Err(xerr);
+            }
+            return Ok(false);
+        }
+
+        let geom = match self.context.connection.get_geometry(window) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(g) => crate::layout::Rect::new(
+                    i32::from(g.x),
+                    i32::from(g.y),
+                    u32::from(g.width),
+                    u32::from(g.height),
+                ),
+                Err(err) => {
+                    let xerr = X11Error::Reply(err);
+                    if is_connection_lost_error(&xerr) {
+                        return Err(xerr);
+                    }
+                    if is_client_disconnect_error(&xerr) {
+                        return Ok(false);
+                    }
+                    return Err(xerr);
+                }
+            },
+            Err(err) => return Err(X11Error::Connection(err)),
+        };
+
+        let strut = match crate::x11::dock::read_dock_strut(
+            &self.context.connection,
+            window,
+            &self.ewmh_atoms,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                if is_connection_lost_error(&err) {
+                    return Err(err);
+                }
+                if is_client_disconnect_error(&err) {
+                    return Ok(false);
+                }
+                eprintln!(
+                    "[WARN  tilo::wm] Failed to read strut for dock 0x{:x}: {}",
+                    window, err
+                );
+                crate::x11::dock::DockStrut::default()
+            }
+        };
+
+        if should_map && !override_redirect {
+            self.context.connection.map_window(window)?;
+        }
+
+        self.dock_state.docks.insert(
+            window,
+            crate::x11::dock::DockWindow {
+                window,
+                rect: geom,
+                strut,
+                override_redirect,
+            },
+        );
+
+        self.sync_workareas_and_retile(false)?;
+        self.context.flush()?;
+        Ok(true)
+    }
+
+    /// Removes an external dock window and recomputes workareas/layouts if needed.
+    pub fn remove_dock_window(&mut self, window: Window) -> Result<bool, X11Error> {
+        if self.dock_state.docks.remove(&window).is_some() {
+            self.sync_workareas_and_retile(false)?;
+            self.context.flush()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Transitions a previously managed client window into an external dock when its
+    /// `_NET_WM_WINDOW_TYPE` dynamically adds `_NET_WM_WINDOW_TYPE_DOCK`.
+    pub fn convert_client_to_dock(&mut self, window: Window) -> Result<(), X11Error> {
+        if !self.client_state.contains(window) {
+            return Ok(());
+        }
+
+        let ws = self
+            .workspace_manager
+            .find_workspace_for(window)
+            .unwrap_or(self.current_workspace);
+        let was_focused = self.focused_window() == Some(window);
+
+        self.workspace_manager.remove_client(window);
+        let next_ws_win = self.workspace_focus.remove_window(ws, window);
+        self.workspace_focus.remove_window_all(window);
+        self.client_state.remove_client(window);
+        if self.scratchpad.client == Some(window) {
+            self.scratchpad.clear_client();
+        }
+
+        let _ = set_window_border_width(&self.context.connection, window, 0);
+        let _ = self.context.connection.ungrab_button(
+            ButtonIndex::ANY,
+            window,
+            ModMask::ANY,
+        );
+        let _ = self.update_ewmh_client_list();
+
+        if was_focused {
+            let next_candidate = next_ws_win
+                .or_else(|| {
+                    self.workspace_manager
+                        .get(ws)
+                        .and_then(|w| w.clients.first().copied())
+                })
+                .filter(|&w| self.client_state.contains(w));
+            if let Some(next_window) = next_candidate {
+                let _ = self.focus_client(next_window);
+            } else {
+                let _ = self.clear_focus();
+            }
+        }
+
+        self.adopt_dock_window(window, false, false)?;
+        self.sync_workareas_and_retile(true)?;
+        Ok(())
+    }
+
     // -- Client Management (Phase 4) --
 
     /// Registers a newly requested window to be managed by the window manager.
@@ -131,7 +275,7 @@ impl WindowManager {
     /// # Returns
     /// `Ok(true)` if the window was newly managed, `Ok(false)` if it was skipped or already managed.
     pub fn manage_window(&mut self, window: Window) -> Result<bool, X11Error> {
-        if self.client_state.contains(window) {
+        if self.is_internal_window(window) || self.client_state.contains(window) {
             return Ok(false);
         }
 
@@ -140,10 +284,16 @@ impl WindowManager {
             Ok(cookie) => match cookie.reply() {
                 Ok(attrs) => attrs,
                 Err(err) => {
-                    eprintln!(
-                        "[WARN  tilo::wm] Failed to get attributes for window 0x{:x}: {:?}",
-                        window, err
-                    );
+                    let xerr = X11Error::Reply(err);
+                    if is_connection_lost_error(&xerr) {
+                        return Err(xerr);
+                    }
+                    if !is_client_disconnect_error(&xerr) {
+                        eprintln!(
+                            "[WARN  tilo::wm] Failed to get attributes for window 0x{:x}: {:?}",
+                            window, xerr
+                        );
+                    }
                     return Ok(false);
                 }
             },
@@ -154,6 +304,26 @@ impl WindowManager {
 
         if attrs.override_redirect {
             return Ok(false);
+        }
+
+        match crate::x11::dock::is_dock_window(&self.context.connection, window, &self.ewmh_atoms) {
+            Ok(true) => {
+                self.adopt_dock_window(window, false, true)?;
+                return Ok(false);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if is_connection_lost_error(&err) {
+                    return Err(err);
+                }
+                if is_client_disconnect_error(&err) {
+                    return Ok(false);
+                }
+                eprintln!(
+                    "[WARN  tilo::wm] Failed to inspect window type for 0x{:x}: {}",
+                    window, err
+                );
+            }
         }
 
         // Subscribe to events on the client window
@@ -331,53 +501,18 @@ impl WindowManager {
     /// 8. Focus the appropriate active window.
     pub fn manage_existing_windows(&mut self) -> Result<(), WmError> {
         let root = self.context.root_window;
-        let tree = self
-            .context
-            .connection
-            .query_tree(root)
-            .map_err(|e| WmError::ConnectionLost(e.to_string()))?
-            .reply()
-            .map_err(|e| WmError::X11ProtocolError(crate::x11::X11Error::Reply(e)))?;
+        let (docks, normal_clients) =
+            super::scan_existing_root_windows(&self.context.connection, root, self)?;
 
-        for child in tree.children {
-            if child == root || child == self.supporting_window {
-                continue;
-            }
-            if self
-                .statusbar
-                .as_ref()
-                .map(|b| b.window_id == child)
-                .unwrap_or(false)
+        for (dock_win, is_override) in docks {
+            if let Err(err) = self.adopt_dock_window(dock_win, is_override, false)
+                && is_connection_lost_error(&err)
             {
-                continue;
+                return Err(WmError::ConnectionLost(err.to_string()));
             }
-            if self
-                .launcher
-                .as_ref()
-                .map(|l| l.window_id == child)
-                .unwrap_or(false)
-            {
-                continue;
-            }
+        }
 
-            let attrs = match self.context.connection.get_window_attributes(child) {
-                Ok(cookie) => match cookie.reply() {
-                    Ok(attrs) => attrs,
-                    Err(err) => {
-                        let xerr = crate::x11::X11Error::Reply(err);
-                        if is_connection_lost_error(&xerr) {
-                            return Err(WmError::ConnectionLost(xerr.to_string()));
-                        }
-                        continue;
-                    }
-                },
-                Err(err) => return Err(WmError::ConnectionLost(err.to_string())),
-            };
-
-            if attrs.override_redirect || attrs.map_state == MapState::UNMAPPED {
-                continue;
-            }
-
+        for child in normal_clients {
             if let Err(err) = self.manage_window(child) {
                 if is_connection_lost_error(&err) {
                     return Err(WmError::ConnectionLost(err.to_string()));
@@ -389,7 +524,7 @@ impl WindowManager {
             }
         }
 
-        let _ = self.retile();
+        let _ = self.sync_workareas_and_retile(true);
         let _ = self.render_statusbar();
         let _ = self.context.flush();
         Ok(())
@@ -539,6 +674,15 @@ impl WindowManager {
         // 2. Remove statusbar
         if let Some(bar) = self.statusbar.take() {
             let _ = bar.destroy(&self.context.connection);
+        }
+        for bar in self.secondary_statusbars.drain(..) {
+            let _ = bar.destroy(&self.context.connection);
+        }
+
+        // Release event masks on external dock windows without touching or closing them
+        for (dock_win, _) in self.dock_state.docks.drain() {
+            let aux = ChangeWindowAttributesAux::default().event_mask(EventMask::NO_EVENT);
+            let _ = self.context.connection.change_window_attributes(dock_win, &aux);
         }
 
         // 3 & 4. Iterate over all managed clients: restore borders, map background windows, remove properties
