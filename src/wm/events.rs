@@ -1036,6 +1036,12 @@ impl WindowManager {
                 let _ = self.render_statusbar();
                 let _ = self.context.flush();
             }
+            Action::BrightnessUp(step) => {
+                crate::brightness::adjust_brightness(step as i8);
+            }
+            Action::BrightnessDown(step) => {
+                crate::brightness::adjust_brightness(-(step as i8));
+            }
         }
         Ok(())
     }
@@ -1127,7 +1133,7 @@ impl WindowManager {
                 .monitor_manager
                 .monitors
                 .iter()
-                .find(|m| bar.rect.x >= m.x && bar.rect.x < (m.x + m.width as i32))
+                .find(|m| bar.rect.overlaps(&Rect::new(m.x, m.y, m.width, m.height)))
                 .map(|m| m.id)
                 .unwrap_or_else(|| self.monitor_manager.active_monitor_id);
             Some((

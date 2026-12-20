@@ -193,6 +193,11 @@ If **any** `bind` directive is present, it completely replaces the built-in defa
 | `focus_tab` | `next`/`prev` | Focus next/previous tab |
 | `close_tab` | — | Close focused tab |
 | `reload` | — | Hot-reload configuration |
+| `volume_up` | `[step]` | Increase volume by `step`% (default `5`) |
+| `volume_down` | `[step]` | Decrease volume by `step`% (default `5`) |
+| `volume_mute` | — | Toggle audio mute |
+| `brightness_up` | `[step]` | Increase screen brightness by `step`% (default `5`, alias `bright_up`) |
+| `brightness_down` | `[step]` | Decrease screen brightness by `step`% (default `5`, alias `bright_down`) |
 | `exit` | — | Quit tilo |
 | `exit_menu` | — | Open exit/power menu in launcher |
 | `quit` | — | Alias for `exit` |
@@ -288,6 +293,18 @@ statusbar true
 
 Supported aliases: `bar`, `enable_statusbar`, `statusbar_enabled`, `bar_enabled`.  
 Accepted values: `true`/`false`, `on`/`off`, `yes`/`no`, `1`/`0`, `enable`/`disable`.
+
+### Status Bar Position & Size
+
+```
+# Dock edge: top (default) or bottom
+bar_position top
+
+# Bar height in pixels (12..=200, default: 24)
+bar_height 24
+```
+
+Supported aliases: `statusbar_position`, `bar_pos`, `statusbar_pos`, `statusbar_height`.
 
 ---
 

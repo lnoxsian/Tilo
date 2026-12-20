@@ -394,8 +394,8 @@ impl WindowManager {
 
         // Apply updated theme and modules to statusbar if active or toggle
         if self.config.statusbar {
-            let bar_height = self.statusbar.as_ref().map(|b| b.rect.height).unwrap_or(24);
-            if let Err(err) = self.enable_statusbar(bar_height) {
+            let bar_thickness = self.config.bar_thickness();
+            if let Err(err) = self.enable_statusbar(bar_thickness) {
                 eprintln!(
                     "[WARN  tilo::wm] Failed to enable statusbar on config reload: {}",
                     err
@@ -432,10 +432,14 @@ impl WindowManager {
                             .statusbar
                             .as_ref()
                             .map(|b| b.rect.height as u16)
-                            .unwrap_or(24);
+                            .unwrap_or(self.config.bar_height as u16);
                         let width = active_mon.width as u16;
                         let x = active_mon.x as i16;
-                        let y = active_mon.y as i16;
+                        let y = if self.config.bar_position == crate::bar::BarPosition::Bottom {
+                            (active_mon.y + active_mon.height as i32 - height as i32) as i16
+                        } else {
+                            active_mon.y as i16
+                        };
                         (width, height, x, y)
                     }
                 };

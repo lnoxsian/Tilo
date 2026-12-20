@@ -110,6 +110,10 @@ pub struct Config {
     pub workspace_tags: Vec<String>,
     /// Whether the built-in statusbar is enabled (default: true).
     pub statusbar: bool,
+    /// Screen edge where the built-in statusbar is docked (`top` or `bottom`, default: top).
+    pub bar_position: crate::bar::BarPosition,
+    /// Statusbar height in pixels (default: 24).
+    pub bar_height: u32,
     /// Visual layout and position of the application launcher ('spotlight' or 'dmenu', default: spotlight).
     pub launcher_position: LauncherPosition,
     /// Whether moving the mouse over a window focuses it automatically (default: false).
@@ -194,6 +198,11 @@ impl Config {
     pub fn launcher_transparency_mode(&self) -> TransparencyMode {
         self.theme.launcher_transparency_mode
     }
+
+    /// Returns the effective statusbar thickness in pixels for the configured `bar_position`.
+    pub fn bar_thickness(&self) -> u32 {
+        self.bar_height
+    }
 }
 
 impl Default for Config {
@@ -227,6 +236,8 @@ impl Default for Config {
             ],
             workspace_tags: (1..=9).map(|i| i.to_string()).collect(),
             statusbar: true,
+            bar_position: crate::bar::BarPosition::Top,
+            bar_height: 24,
             launcher_position: LauncherPosition::Spotlight,
             focus_on_hover: false,
             lock_command: None,
@@ -1118,6 +1129,48 @@ fn parse_line(
                 || val == "enabled";
         }
 
+        // --- Statusbar Position & Dimensions ---
+        "bar_position" | "statusbar_position" | "bar_pos" | "statusbar_pos" => {
+            if line.len() < 2 {
+                return Err(ConfigError::ParseError {
+                    line: line_number,
+                    message: format!(
+                        "Directive '{}' requires a position argument ('top' or 'bottom')",
+                        directive
+                    ),
+                });
+            }
+            let val = token_to_string(line[1]);
+            match crate::bar::BarPosition::parse(&val) {
+                Some(pos) => config.bar_position = pos,
+                None => {
+                    return Err(ConfigError::InvalidValue {
+                        line: line_number,
+                        value: format!(
+                            "Unknown statusbar position '{}'. Supported: 'top', 'bottom'",
+                            val
+                        ),
+                    });
+                }
+            }
+        }
+        "bar_height" | "statusbar_height" => {
+            if line.len() < 2 {
+                return Err(ConfigError::ParseError {
+                    line: line_number,
+                    message: format!("Directive '{}' requires a pixel height (12..=200)", directive),
+                });
+            }
+            let val = token_to_u32(line[1], line_number, directive)?;
+            if !(12..=200).contains(&val) {
+                return Err(ConfigError::InvalidValue {
+                    line: line_number,
+                    value: format!("Statusbar height {} out of range (12..=200)", val),
+                });
+            }
+            config.bar_height = val;
+        }
+
         // --- Statusbar Modules Configuration ---
         "bar_modules" | "statusbar_modules" | "modules" | "bar_components" => {
             if line.len() < 2 {
@@ -1796,6 +1849,22 @@ fn parse_action(tokens: &[&Token], line: usize, config: &Config) -> Result<Actio
             Ok(Action::VolumeDown(step))
         }
         "volume_mute" | "vol_mute" | "toggle_mute" => Ok(Action::VolumeToggleMute),
+        "brightness_up" | "bright_up" => {
+            let step = if tokens.len() >= 2 {
+                token_to_u32(tokens[1], line, "brightness_up")? as u8
+            } else {
+                5
+            };
+            Ok(Action::BrightnessUp(step))
+        }
+        "brightness_down" | "bright_down" => {
+            let step = if tokens.len() >= 2 {
+                token_to_u32(tokens[1], line, "brightness_down")? as u8
+            } else {
+                5
+            };
+            Ok(Action::BrightnessDown(step))
+        }
         unknown => Err(ConfigError::InvalidValue {
             line,
             value: unknown.to_string(),
@@ -1900,6 +1969,10 @@ border_urgent #ff0000
 # --- Status Bar & Workspace Behavior ---
 # Enable or disable the built-in status bar entirely (set to false to reclaim screen space).
 # statusbar true
+
+# Screen edge for the status bar: top (default) or bottom.
+# bar_position top
+# bar_height 24                     # Height in px (12..=200)
 
 # Enable clicking on workspace tags in the status bar to switch workspaces.
 workspace_mouse true
@@ -2059,6 +2132,10 @@ bind XF86AudioMute          volume_mute
 bind $mod+F12               volume_up 5
 bind $mod+F11               volume_down 5
 bind $mod+F10               volume_mute
+
+# Display Brightness Controls
+bind XF86MonBrightnessUp    brightness_up 5
+bind XF86MonBrightnessDown  brightness_down 5
 "#;
 
 /// Resolves the default configuration file path (`~/.config/tilo/config`).
@@ -2547,6 +2624,35 @@ bind $mod+F10 vol_mute
     }
 
     #[test]
+    fn test_parse_brightness_bindings() {
+        let input = r#"
+bind XF86MonBrightnessUp brightness_up
+bind XF86MonBrightnessDown brightness_down 10
+bind $mod+F6 bright_up 2
+bind $mod+F5 bright_down 2
+"#;
+        let config = parse(&tokenize(input).unwrap()).unwrap();
+        assert_eq!(config.bindings.len(), 4);
+
+        assert_eq!(config.bindings[0].action, Action::BrightnessUp(5));
+        assert_eq!(
+            config.bindings[0].keysym,
+            crate::keybind::XF86_MON_BRIGHTNESS_UP
+        );
+        assert_eq!(config.bindings[0].modifiers, 0);
+
+        assert_eq!(config.bindings[1].action, Action::BrightnessDown(10));
+        assert_eq!(
+            config.bindings[1].keysym,
+            crate::keybind::XF86_MON_BRIGHTNESS_DOWN
+        );
+        assert_eq!(config.bindings[1].modifiers, 0);
+
+        assert_eq!(config.bindings[2].action, Action::BrightnessUp(2));
+        assert_eq!(config.bindings[3].action, Action::BrightnessDown(2));
+    }
+
+    #[test]
     fn test_parse_shutdown_timeout() {
         let tokens = tokenize("shutdown_timeout 3500\n").unwrap();
         let config = parse(&tokens).unwrap();
@@ -2874,5 +2980,39 @@ for_window [title="VLC*"] fullscreen enable
         } else {
             panic!("Expected Criteria condition");
         }
+    }
+
+    #[test]
+    fn test_parse_bar_position_and_dimensions() {
+        let cfg_default = Config::default();
+        assert_eq!(cfg_default.bar_position, crate::bar::BarPosition::Top);
+        assert_eq!(cfg_default.bar_height, 24);
+        assert_eq!(cfg_default.bar_thickness(), 24);
+
+        let cfg_bottom = parse(
+            &tokenize("bar_position bottom\nbar_height 30\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg_bottom.bar_position, crate::bar::BarPosition::Bottom);
+        assert_eq!(cfg_bottom.bar_height, 30);
+        assert_eq!(cfg_bottom.bar_thickness(), 30);
+
+        let cfg_top = parse(&tokenize("statusbar_position Top\nstatusbar_height 28\n").unwrap()).unwrap();
+        assert_eq!(cfg_top.bar_position, crate::bar::BarPosition::Top);
+        assert_eq!(cfg_top.bar_height, 28);
+        assert_eq!(cfg_top.bar_thickness(), 28);
+
+        assert!(matches!(
+            parse(&tokenize("bar_position left\n").unwrap()),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            parse(&tokenize("bar_position right\n").unwrap()),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            parse(&tokenize("bar_height 4\n").unwrap()),
+            Err(ConfigError::InvalidValue { .. })
+        ));
     }
 }

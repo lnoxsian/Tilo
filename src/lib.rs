@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod autostart;
 pub mod bar;
+pub mod brightness;
 pub mod client;
 pub mod config;
 pub mod container;
@@ -21,6 +22,7 @@ pub mod x11;
 
 pub use audio::{AudioBackend, VolumeState, adjust_volume, get_volume, toggle_mute};
 pub use bar as statusbar;
+pub use brightness::{BrightnessBackend, adjust_brightness, get_brightness};
 pub use input::keybind;
 pub use input::mouse;
 pub use workspace::focus;

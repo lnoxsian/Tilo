@@ -300,6 +300,26 @@ pub fn compute_monitor_usable_rect<'a>(
     screen_w: u16,
     screen_h: u16,
 ) -> Rect {
+    let statusbar = statusbar_rect.map(|bar| {
+        let pos = if bar.y <= mon.y {
+            crate::bar::BarPosition::Top
+        } else {
+            crate::bar::BarPosition::Bottom
+        };
+        (bar, pos)
+    });
+    compute_monitor_usable_rect_with_position(mon, statusbar, docks, screen_w, screen_h)
+}
+
+/// Computes the effective usable tiling rectangle for a monitor, using an explicit
+/// [`crate::bar::BarPosition`] for Tilo's built-in statusbar.
+pub fn compute_monitor_usable_rect_with_position<'a>(
+    mon: &Monitor,
+    statusbar: Option<(Rect, crate::bar::BarPosition)>,
+    docks: impl Iterator<Item = &'a DockWindow>,
+    screen_w: u16,
+    screen_h: u16,
+) -> Rect {
     if mon.width == 0 || mon.height == 0 {
         return Rect::new(mon.x, mon.y, mon.width.max(1), mon.height.max(1));
     }
@@ -317,9 +337,17 @@ pub fn compute_monitor_usable_rect<'a>(
 
     let mut bounds = mon_bounds;
 
-    if let Some(bar) = statusbar_rect {
-        let bar_bottom = (bar.y as i64 + bar.height as i64).clamp(my1, my2);
-        bounds.top = bounds.top.max(bar_bottom);
+    if let Some((bar, position)) = statusbar {
+        match position {
+            crate::bar::BarPosition::Top => {
+                let bar_bottom = (bar.y as i64 + bar.height as i64).clamp(my1, my2);
+                bounds.top = bounds.top.max(bar_bottom);
+            }
+            crate::bar::BarPosition::Bottom => {
+                let bar_top = (bar.y as i64).clamp(my1, my2);
+                bounds.bottom = bounds.bottom.min(bar_top);
+            }
+        }
     }
 
     let sw = (screen_w as i64).max(mx2);
@@ -586,5 +614,35 @@ mod tests {
 
         assert_eq!(u0, Rect::new(0, 0, 1920, 1044));
         assert_eq!(u1, Rect::new(1920, 130, 1920, 1050));
+    }
+
+    #[test]
+    fn test_compute_monitor_usable_rect_all_bar_positions() {
+        let mon = Monitor::new(0, 0, 0, 1920, 1080, 1, true);
+        let empty: [DockWindow; 0] = [];
+
+        let top_bar = crate::bar::BarPosition::Top.rect_for_bounds(0, 0, 1920, 1080, 24);
+        assert_eq!(
+            compute_monitor_usable_rect_with_position(
+                &mon,
+                Some((top_bar, crate::bar::BarPosition::Top)),
+                empty.iter(),
+                1920,
+                1080
+            ),
+            Rect::new(0, 24, 1920, 1056)
+        );
+
+        let bottom_bar = crate::bar::BarPosition::Bottom.rect_for_bounds(0, 0, 1920, 1080, 28);
+        assert_eq!(
+            compute_monitor_usable_rect_with_position(
+                &mon,
+                Some((bottom_bar, crate::bar::BarPosition::Bottom)),
+                empty.iter(),
+                1920,
+                1080
+            ),
+            Rect::new(0, 0, 1920, 1052)
+        );
     }
 }

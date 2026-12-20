@@ -61,7 +61,7 @@ fn main() {
         }
     };
     if wm.config.statusbar
-        && let Err(err) = wm.enable_statusbar(24)
+        && let Err(err) = wm.enable_statusbar(wm.config.bar_thickness())
     {
         eprintln!("[WARN  tilo::wm] Failed to enable statusbar: {}", err);
     }

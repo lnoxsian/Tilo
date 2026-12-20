@@ -110,6 +110,49 @@ impl Default for ColorScheme {
     }
 }
 
+/// Screen edge where the built-in statusbar is docked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BarPosition {
+    /// Docked along the top edge of each monitor (default).
+    #[default]
+    Top,
+    /// Docked along the bottom edge of each monitor.
+    Bottom,
+}
+
+impl BarPosition {
+    /// Parses a case-insensitive position name (`top` or `bottom`).
+    pub fn parse(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("top") {
+            Some(Self::Top)
+        } else if trimmed.eq_ignore_ascii_case("bottom") {
+            Some(Self::Bottom)
+        } else {
+            None
+        }
+    }
+
+    /// Computes the statusbar rectangle for a monitor/screen bounding box and bar height.
+    pub fn rect_for_bounds(
+        self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        thickness: u32,
+    ) -> Rect {
+        let h = thickness.clamp(1, height.max(1));
+        match self {
+            Self::Top => Rect::new(x, y, width.max(1), h),
+            Self::Bottom => {
+                let bar_y = y + height as i32 - h as i32;
+                Rect::new(x, bar_y, width.max(1), h)
+            }
+        }
+    }
+}
+
 /// Core struct representing the built-in statusbar.
 /// Clickable hit targets on the status bar.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -150,6 +193,8 @@ pub struct Statusbar {
     pub opacity: f32,
     /// Configured compositor transparency mode.
     pub transparency_mode: crate::config::TransparencyMode,
+    /// Docked screen edge for this statusbar (`Top` or `Bottom`).
+    pub position: BarPosition,
 }
 
 impl Statusbar {
@@ -186,6 +231,7 @@ impl Statusbar {
             colormap: None,
             opacity: 1.0,
             transparency_mode: crate::config::TransparencyMode::Window,
+            position: BarPosition::Top,
         }
     }
 
@@ -465,6 +511,7 @@ impl Statusbar {
             self.separator.hash(&mut hasher);
             self.opacity.to_bits().hash(&mut hasher);
             self.transparency_mode.hash(&mut hasher);
+            self.position.hash(&mut hasher);
             r.bg_alpha.hash(&mut hasher);
             let sig = hasher.finish();
 
@@ -526,7 +573,15 @@ impl Statusbar {
         conn.configure_window(self.window_id, &aux)?;
 
         // 2. Update EWMH strut reservation for the new geometry
-        let _ = set_statusbar_struts(conn, self.window_id, new_rect);
+        let screen_setup = &conn.setup().roots[0];
+        let _ = set_statusbar_struts_for_position(
+            conn,
+            self.window_id,
+            new_rect,
+            self.position,
+            screen_setup.width_in_pixels,
+            screen_setup.height_in_pixels,
+        );
 
         // 3. Resize the off-screen pixmap in the renderer (preserving 32-bit depth if ARGB)
         let target_depth = if self.depth > 0 { self.depth } else { root_depth };
@@ -560,47 +615,72 @@ impl Statusbar {
 // Window Creation with override_redirect, _NET_WM_WINDOW_TYPE, and struts
 // ---------------------------------------------------------------------------
 
-/// Sets the EWMH strut properties on the statusbar window to reserve screen space.
+/// Sets the EWMH strut properties on the statusbar window to reserve screen space
+/// along the top edge.
 pub fn set_statusbar_struts(
     conn: &impl Connection,
     window_id: u32,
     rect: Rect,
 ) -> Result<(), StatusbarError> {
-    let top_strut = (rect.y + rect.height as i32).max(0) as u32;
-    let bottom_strut = 0u32;
-    let net_wm_strut = conn.intern_atom(false, b"_NET_WM_STRUT")?.reply()?.atom;
+    let screen = &conn.setup().roots[0];
+    set_statusbar_struts_for_position(
+        conn,
+        window_id,
+        rect,
+        BarPosition::Top,
+        screen.width_in_pixels,
+        screen.height_in_pixels,
+    )
+}
+
+/// Sets the EWMH strut properties on the statusbar window for a specific docked edge.
+pub fn set_statusbar_struts_for_position(
+    conn: &impl Connection,
+    window_id: u32,
+    rect: Rect,
+    position: BarPosition,
+    _screen_width: u16,
+    screen_height: u16,
+) -> Result<(), StatusbarError> {
+    let (mut top, mut bottom) = (0u32, 0u32);
+    let mut strut_partial = [0u32; 12];
+
+    let x_start = rect.x.max(0) as u32;
+    let x_end = if rect.width > 0 {
+        (rect.x + rect.width as i32 - 1).max(rect.x).max(0) as u32
+    } else {
+        0
+    };
+
+    match position {
+        BarPosition::Top => {
+            top = (rect.y + rect.height as i32).max(0) as u32;
+            strut_partial[8] = x_start;
+            strut_partial[9] = x_end;
+        }
+        BarPosition::Bottom => {
+            bottom = (screen_height as i32 - rect.y).max(0) as u32;
+            strut_partial[10] = x_start;
+            strut_partial[11] = x_end;
+        }
+    }
+
+    strut_partial[2] = top;
+    strut_partial[3] = bottom;
+
+    let strut_cookie = conn.intern_atom(false, b"_NET_WM_STRUT")?;
+    let partial_cookie = conn.intern_atom(false, b"_NET_WM_STRUT_PARTIAL")?;
+    let net_wm_strut = strut_cookie.reply()?.atom;
+    let net_wm_strut_partial = partial_cookie.reply()?.atom;
+
     conn.change_property32(
         PropMode::REPLACE,
         window_id,
         net_wm_strut,
         AtomEnum::CARDINAL,
-        &[0, 0, top_strut, bottom_strut],
+        &[0, 0, top, bottom],
     )?;
 
-    let net_wm_strut_partial = conn
-        .intern_atom(false, b"_NET_WM_STRUT_PARTIAL")?
-        .reply()?
-        .atom;
-    let top_start_x = rect.x.max(0) as u32;
-    let top_end_x = if rect.width > 0 {
-        (rect.x + rect.width as i32 - 1).max(rect.x).max(0) as u32
-    } else {
-        0
-    };
-    let strut_partial: [u32; 12] = [
-        0,            // left
-        0,            // right
-        top_strut,    // top
-        bottom_strut, // bottom
-        0,
-        0, // left_start_y, left_end_y
-        0,
-        0, // right_start_y, right_end_y
-        top_start_x,
-        top_end_x, // top_start_x, top_end_x (inclusive EWMH coordinates)
-        0,
-        0, // bottom_start_x, bottom_end_x
-    ];
     conn.change_property32(
         PropMode::REPLACE,
         window_id,
@@ -656,6 +736,25 @@ pub fn create_statusbar_window_with_surface(
     surface: &crate::x11::WindowTransparencySurface,
     opacity: f32,
 ) -> Result<u32, StatusbarError> {
+    create_statusbar_window_with_surface_and_position(
+        conn,
+        screen,
+        rect,
+        surface,
+        opacity,
+        BarPosition::Top,
+    )
+}
+
+/// Creates and maps the statusbar window using the resolved visual, opacity, and docked edge.
+pub fn create_statusbar_window_with_surface_and_position(
+    conn: &impl Connection,
+    screen: &Screen,
+    rect: Rect,
+    surface: &crate::x11::WindowTransparencySurface,
+    opacity: f32,
+    position: BarPosition,
+) -> Result<u32, StatusbarError> {
     let window_id = conn.generate_id()?;
 
     let mut aux = CreateWindowAux::new()
@@ -703,7 +802,14 @@ pub fn create_statusbar_window_with_surface(
     )?;
 
     // 2. Set _NET_WM_STRUT and _NET_WM_STRUT_PARTIAL
-    set_statusbar_struts(conn, window_id, rect)?;
+    set_statusbar_struts_for_position(
+        conn,
+        window_id,
+        rect,
+        position,
+        screen.width_in_pixels,
+        screen.height_in_pixels,
+    )?;
 
     // 3. Apply compositor window opacity if configured for Window mode
     if surface.use_window_opacity {
@@ -916,5 +1022,24 @@ Cached:          2000000 kB
         let change_none = vol.set_state(None);
         assert_eq!(change_none, ModuleUpdate::Changed("VOL N/A".to_string()));
         assert_eq!(vol.current_text(), "VOL N/A");
+    }
+
+    #[test]
+    fn test_bar_position_parse_and_rect_for_bounds() {
+        assert_eq!(BarPosition::parse("top"), Some(BarPosition::Top));
+        assert_eq!(BarPosition::parse("BOTTOM"), Some(BarPosition::Bottom));
+        assert_eq!(BarPosition::parse(" Top "), Some(BarPosition::Top));
+        assert_eq!(BarPosition::parse("left"), None);
+        assert_eq!(BarPosition::parse("right"), None);
+        assert_eq!(BarPosition::parse("center"), None);
+
+        assert_eq!(
+            BarPosition::Top.rect_for_bounds(1920, 100, 1920, 1080, 24),
+            Rect::new(1920, 100, 1920, 24)
+        );
+        assert_eq!(
+            BarPosition::Bottom.rect_for_bounds(1920, 100, 1920, 1080, 28),
+            Rect::new(1920, 1152, 1920, 28)
+        );
     }
 }

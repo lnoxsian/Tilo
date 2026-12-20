@@ -1,6 +1,6 @@
 # Built-in Status Bar
 
-The tilo status bar is an integrated X11 window — not an external process. It occupies the top of the primary/active screen and is created at startup with a height of 24 pixels.
+The tilo status bar is an integrated X11 window — not an external process. By default it occupies the top of each monitor with a height of 24 pixels, and can be positioned at either the `top` or `bottom` of the screen.
 
 ---
 
@@ -10,11 +10,23 @@ The tilo status bar is an integrated X11 window — not an external process. It 
 |---|---|
 | Window type | `override_redirect` X11 dock |
 | EWMH type | `_NET_WM_WINDOW_TYPE_DOCK` |
-| Position | Top of the active screen |
-| Height | 24 pixels (initial; updated on monitor changes) |
+| Position | Configurable (`top` or `bottom`; default `top`) |
+| Height | Configurable via `bar_height` (`12..=200`, default `24px`) |
 | Strut | Published via `_NET_WM_STRUT` and `_NET_WM_STRUT_PARTIAL` |
 
 The bar is stored as `Option<Statusbar>` inside `WindowManager`, not as a separate process.
+
+### Position & Size Configuration
+
+```ini
+# Dock edge: top (default) or bottom
+bar_position bottom
+
+# Bar height in pixels (12..=200, default 24)
+bar_height 28
+```
+
+Supported aliases: `statusbar_position`, `bar_pos`, `statusbar_pos`, `statusbar_height`.
 
 ### Enabling or Disabling the Bar
 

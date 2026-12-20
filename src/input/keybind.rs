@@ -48,11 +48,13 @@ pub const XK_F10: Keysym = 0xffc7;
 pub const XK_F11: Keysym = 0xffc8;
 pub const XK_F12: Keysym = 0xffc9;
 
-// Multimedia Keysym Constants (XF86Audio*)
+// Multimedia Keysym Constants (XF86Audio* & XF86MonBrightness*)
 pub const XF86_AUDIO_LOWER_VOLUME: Keysym = 0x1008_ff11;
 pub const XF86_AUDIO_MUTE: Keysym = 0x1008_ff12;
 pub const XF86_AUDIO_RAISE_VOLUME: Keysym = 0x1008_ff13;
 pub const XF86_AUDIO_MIC_MUTE: Keysym = 0x1008_ffb2;
+pub const XF86_MON_BRIGHTNESS_UP: Keysym = 0x1008_ff02;
+pub const XF86_MON_BRIGHTNESS_DOWN: Keysym = 0x1008_ff03;
 
 pub const XK_A: Keysym = 0x0061;
 pub const XK_B: Keysym = 0x0062;
@@ -159,6 +161,10 @@ pub enum Action {
     VolumeDown(u8),
     /// Toggle audio output mute state.
     VolumeToggleMute,
+    /// Increase screen brightness by the specified percentage step.
+    BrightnessUp(u8),
+    /// Decrease screen brightness by the specified percentage step.
+    BrightnessDown(u8),
 }
 
 /// Represents a single keybinding configuration.
@@ -248,6 +254,10 @@ pub fn parse_keysym(name: &str) -> Option<Keysym> {
         "XF86AudioLowerVolume" | "AudioLowerVolume" | "VolumeDown" => Some(XF86_AUDIO_LOWER_VOLUME),
         "XF86AudioMute" | "AudioMute" | "VolumeMute" => Some(XF86_AUDIO_MUTE),
         "XF86AudioMicMute" | "AudioMicMute" => Some(XF86_AUDIO_MIC_MUTE),
+        "XF86MonBrightnessUp" | "MonBrightnessUp" | "BrightnessUp" => Some(XF86_MON_BRIGHTNESS_UP),
+        "XF86MonBrightnessDown" | "MonBrightnessDown" | "BrightnessDown" => {
+            Some(XF86_MON_BRIGHTNESS_DOWN)
+        }
         s if s.len() == 1 => {
             if let Some(c) = s.chars().next() {
                 if c.is_ascii() {
@@ -409,6 +419,9 @@ pub fn default_keybindings() -> Vec<KeyBind> {
         KeyBind::new(MOD_SUPER, XK_F12, Action::VolumeUp(5)),
         KeyBind::new(MOD_SUPER, XK_F11, Action::VolumeDown(5)),
         KeyBind::new(MOD_SUPER, XK_F10, Action::VolumeToggleMute),
+        // Display Brightness Keys
+        KeyBind::new(0, XF86_MON_BRIGHTNESS_UP, Action::BrightnessUp(5)),
+        KeyBind::new(0, XF86_MON_BRIGHTNESS_DOWN, Action::BrightnessDown(5)),
     ]
 }
 
@@ -494,5 +507,19 @@ mod tests {
         assert!(binds.iter().any(|b| b.modifiers == MOD_SUPER
             && b.keysym == XK_F10
             && b.action == Action::VolumeToggleMute));
+        assert!(binds.iter().any(|b| b.modifiers == 0
+            && b.keysym == XF86_MON_BRIGHTNESS_UP
+            && b.action == Action::BrightnessUp(5)));
+        assert!(binds.iter().any(|b| b.modifiers == 0
+            && b.keysym == XF86_MON_BRIGHTNESS_DOWN
+            && b.action == Action::BrightnessDown(5)));
+        assert_eq!(
+            parse_keysym("XF86MonBrightnessUp"),
+            Some(XF86_MON_BRIGHTNESS_UP)
+        );
+        assert_eq!(
+            parse_keysym("BrightnessDown"),
+            Some(XF86_MON_BRIGHTNESS_DOWN)
+        );
     }
 }

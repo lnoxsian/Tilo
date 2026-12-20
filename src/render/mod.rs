@@ -847,6 +847,7 @@ impl Renderer {
     /// active window title, and right-aligned system modules into the double-buffer pixmap,
     /// then blits the result to the statusbar window.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn render_statusbar(
         &self,
         conn: &impl Connection,

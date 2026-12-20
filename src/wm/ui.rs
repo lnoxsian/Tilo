@@ -33,12 +33,14 @@ impl WindowManager {
             is_core,
         )?;
 
-        let win_id = crate::bar::create_statusbar_window_with_surface(
+        let position = self.config.bar_position;
+        let win_id = crate::bar::create_statusbar_window_with_surface_and_position(
             &self.context.connection,
             screen,
             rect,
             &surface,
             bar_opacity,
+            position,
         )?;
         let _ = self
             .cursor_manager
@@ -48,6 +50,7 @@ impl WindowManager {
         bar.colormap = surface.colormap;
         bar.opacity = bar_opacity;
         bar.transparency_mode = bar_mode;
+        bar.position = position;
         bar.separator = self.config.bar_separator().to_string();
         bar.set_workspace_tags(&self.config.workspace_tags);
         bar.set_workspace(ws_tag, occupied);
@@ -91,18 +94,22 @@ impl WindowManager {
             .find(|m| m.is_primary)
             .or_else(|| self.monitor_manager.monitors.first())
             .cloned();
-        let (prim_x, prim_y, prim_w, prim_id, prim_ws) = if let Some(ref m) = primary_mon {
-            (m.x, m.y, m.width, m.id, m.workspace)
+        let (prim_x, prim_y, prim_w, prim_h, prim_id, prim_ws) = if let Some(ref m) = primary_mon {
+            (m.x, m.y, m.width, m.height, m.id, m.workspace)
         } else {
             (
                 0,
                 0,
                 self.context.screen_width as u32,
+                self.context.screen_height as u32,
                 0,
                 self.current_workspace,
             )
         };
-        let prim_rect = Rect::new(prim_x, prim_y, prim_w, height);
+        let prim_rect =
+            self.config
+                .bar_position
+                .rect_for_bounds(prim_x, prim_y, prim_w, prim_h, height);
         let prim_tag = crate::workspace::workspace_to_tag(prim_ws);
         let occupied_prim = self.monitor_occupied_tags(prim_id);
         let bar = self.create_statusbar_for_rect(
@@ -145,7 +152,13 @@ impl WindowManager {
             .filter(|m| *m == crate::bar::modules::BarModuleType::Clock)
             .collect();
 
-        let sec_rect = Rect::new(mon.x, mon.y, mon.width, height);
+        let sec_rect = self.config.bar_position.rect_for_bounds(
+            mon.x,
+            mon.y,
+            mon.width,
+            mon.height,
+            height,
+        );
         let sec_tag = crate::workspace::workspace_to_tag(mon.workspace);
         let occupied_sec = self.monitor_occupied_tags(mon.id);
         self.create_statusbar_for_rect(sec_rect, &sec_modules, sec_tag, &occupied_sec, "secondary")
@@ -221,18 +234,14 @@ impl WindowManager {
 
     /// Redraws all active statusbar UIs (primary and secondary) using their attached renderers.
     pub fn render_statusbar(&mut self) -> Result<(), StatusbarError> {
-        let primary_mon = self
+        let (primary_id, primary_ws) = self
             .monitor_manager
             .monitors
             .iter()
             .find(|m| m.is_primary)
             .or_else(|| self.monitor_manager.monitors.first())
-            .cloned();
-        let primary_id = primary_mon.as_ref().map(|m| m.id).unwrap_or(0);
-        let primary_ws = primary_mon
-            .as_ref()
-            .map(|m| m.workspace)
-            .unwrap_or(self.current_workspace);
+            .map(|m| (m.id, m.workspace))
+            .unwrap_or((0, self.current_workspace));
 
         // 1. Render primary statusbar
         let (primary_title, primary_layout_sym, primary_tabs) =
@@ -256,17 +265,22 @@ impl WindowManager {
             }
         }
 
+        if self.secondary_statusbars.is_empty() {
+            return Ok(());
+        }
+
         // 2. Precompute info for secondary statusbars to avoid borrowing self while iterating iter_mut
-        let monitors = self.monitor_manager.monitors.clone();
         let sec_info: Vec<_> = self
             .secondary_statusbars
             .iter()
             .map(|bar| {
-                let mon = monitors
+                let (sec_mon_id, sec_ws) = self
+                    .monitor_manager
+                    .monitors
                     .iter()
-                    .find(|m| bar.rect.x >= m.x && bar.rect.x < (m.x + m.width as i32));
-                let sec_mon_id = mon.map(|m| m.id).unwrap_or(1);
-                let sec_ws = mon.map(|m| m.workspace).unwrap_or(11);
+                    .find(|m| bar.rect.overlaps(&Rect::new(m.x, m.y, m.width, m.height)))
+                    .map(|m| (m.id, m.workspace))
+                    .unwrap_or((1, 11));
                 let (sec_title, sec_layout_sym, sec_tabs) = self.workspace_display_info(sec_ws);
                 let sec_tag = crate::workspace::workspace_to_tag(sec_ws);
                 let occupied_sec = self.monitor_occupied_tags(sec_mon_id);
@@ -361,10 +375,14 @@ impl WindowManager {
                     .statusbar
                     .as_ref()
                     .map(|b| b.rect.height as u16)
-                    .unwrap_or(24);
+                    .unwrap_or(self.config.bar_height as u16);
                 let width = active_mon.width as u16;
                 let x = active_mon.x as i16;
-                let y = active_mon.y as i16;
+                let y = if self.config.bar_position == crate::bar::BarPosition::Bottom {
+                    (active_mon.y + active_mon.height as i32 - height as i32) as i16
+                } else {
+                    active_mon.y as i16
+                };
                 (width, height, x, y)
             }
         };

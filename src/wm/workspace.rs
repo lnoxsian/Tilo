@@ -194,25 +194,24 @@ impl WindowManager {
 
     /// Returns the statusbar docked on the given monitor, if any.
     pub fn statusbar_for_monitor(&self, mon: &crate::monitor::Monitor) -> Option<&Statusbar> {
-        let is_on_mon = |b: &Statusbar| {
-            b.rect.y <= mon.y
-                && (b.rect.y + b.rect.height as i32) > mon.y
-                && b.rect.x < (mon.x + mon.width as i32)
-                && (b.rect.x + b.rect.width as i32) > mon.x
-        };
+        let mon_rect = Rect::new(mon.x, mon.y, mon.width, mon.height);
         self.statusbar
             .as_ref()
-            .filter(|b| is_on_mon(b))
-            .or_else(|| self.secondary_statusbars.iter().find(|b| is_on_mon(b)))
+            .filter(|b| b.rect.overlaps(&mon_rect))
+            .or_else(|| {
+                self.secondary_statusbars
+                    .iter()
+                    .find(|b| b.rect.overlaps(&mon_rect))
+            })
     }
 
     /// Calculates the usable screen area on a given monitor after accounting for built-in
     /// statusbar and external EWMH dock reservations.
     pub fn usable_rect_for_monitor(&self, mon: &crate::monitor::Monitor) -> Rect {
-        let bar_rect = self.statusbar_for_monitor(mon).map(|b| b.rect);
-        crate::x11::dock::compute_monitor_usable_rect(
+        let bar_info = self.statusbar_for_monitor(mon).map(|b| (b.rect, b.position));
+        crate::x11::dock::compute_monitor_usable_rect_with_position(
             mon,
-            bar_rect,
+            bar_info,
             self.dock_state.docks.values(),
             self.context.screen_width,
             self.context.screen_height,
@@ -1057,20 +1056,28 @@ impl WindowManager {
         );
 
         // 4. Update the Statusbars to match the updated monitors
+        let bar_pos = self.config.bar_position;
+        let bar_thickness = self.config.bar_thickness();
         if let Some(ref mut bar) = self.statusbar {
+            bar.position = bar_pos;
             let primary_mon = self
                 .monitor_manager
                 .monitors
                 .iter()
                 .find(|m| m.is_primary)
                 .or_else(|| self.monitor_manager.monitors.first());
-            let (bar_x, bar_y, bar_w, prim_id) = if let Some(m) = primary_mon {
-                (m.x, m.y, m.width, Some(m.id))
+            let (mon_x, mon_y, mon_w, mon_h, prim_id) = if let Some(m) = primary_mon {
+                (m.x, m.y, m.width, m.height, Some(m.id))
             } else {
-                (0, 0, self.context.screen_width as u32, None)
+                (
+                    0,
+                    0,
+                    self.context.screen_width as u32,
+                    self.context.screen_height as u32,
+                    None,
+                )
             };
-            let bar_height = bar.rect.height;
-            let new_bar_rect = Rect::new(bar_x, bar_y, bar_w, bar_height);
+            let new_bar_rect = bar_pos.rect_for_bounds(mon_x, mon_y, mon_w, mon_h, bar_thickness);
             let screen = &self.context.connection.setup().roots[self.context.screen_num];
             let root_depth = screen.root_depth;
             let bar_depth = if bar.depth > 0 { bar.depth } else { root_depth };
@@ -1090,7 +1097,9 @@ impl WindowManager {
                     .iter_mut()
                     .zip(sec_monitors.iter())
                 {
-                    let sec_rect = Rect::new(mon.x, mon.y, mon.width, bar_height);
+                    sec_bar.position = bar_pos;
+                    let sec_rect =
+                        bar_pos.rect_for_bounds(mon.x, mon.y, mon.width, mon.height, bar_thickness);
                     let sec_depth = if sec_bar.depth > 0 {
                         sec_bar.depth
                     } else {
@@ -1103,7 +1112,7 @@ impl WindowManager {
                     let _ = old_sec.destroy(&self.context.connection);
                 }
                 for m in &sec_monitors {
-                    if let Ok(sec_bar) = self.create_secondary_statusbar(m, bar_height) {
+                    if let Ok(sec_bar) = self.create_secondary_statusbar(m, bar_thickness) {
                         self.secondary_statusbars.push(sec_bar);
                     }
                 }
